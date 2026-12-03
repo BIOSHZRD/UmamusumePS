@@ -14,7 +14,9 @@ The roster keeps growing, all offline-safe:
   - finishing a career (single_mode_team.handle_finish) appends a real record
     built from that run's actual final stats/aptitudes/skills
     (build_trained_chara_from_career);
-  - the generated veteran pool itself is re-generated on a version bump.
+  - the generated veteran pool itself is re-generated on a version bump;
+  - newly released trainees absent from the checked-in reference list are
+    synthesized from the region's current master.mdb.
 
 trained_chara_id bands keep these separable so a re-seed never destroys
 player progress:
@@ -43,6 +45,7 @@ from __future__ import annotations
 
 import copy
 import functools
+import hashlib
 import json
 import random
 import zlib
@@ -61,8 +64,8 @@ ROSTER_KEY = "legacy_roster"
 # Bumped whenever the seeding rule changes; a viewer whose stored
 # ROSTER_VERSION_KEY doesn't match gets re-seeded once (old roster backed up).
 # v1 = top-N curated from the captured account roster; v2 = procedurally
-# generated from uma_data.json (needs no captured data -> offline-capable).
-ROSTER_VERSION = "house_v6"
+# generated from uma_data.json; v7 adds newly released master.mdb trainees.
+ROSTER_VERSION = "house_v7"
 ROSTER_VERSION_KEY = "roster_version"
 ROSTER_BACKUP_KEY = "legacy_roster_pre_house"
 
@@ -151,6 +154,103 @@ with open(_REF_DIR / "uma_data.json", encoding="utf-8") as _uma_f:
     _UMA_DATA = [u for u in json.load(_uma_f) if u.get("cardId")]
 
 _APT_LETTER_TO_VALUE = {"S": 8, "A": 7, "B": 6, "C": 5, "D": 4, "E": 3, "F": 2, "G": 1}
+_APT_VALUE_TO_LETTER = {value: letter for letter, value in _APT_LETTER_TO_VALUE.items()}
+_HOUSE_UMA_DATA: list[dict] | None = None
+
+
+def _house_uma_data() -> list[dict]:
+    """Checked-in templates plus one current card for each newly released trainee.
+
+    The reference file is intentionally static, but Global/JP master.mdb
+    already contains the current card stats, aptitudes and skill set. Using
+    those rows keeps the generated veteran pool current without shipping game
+    assets or hand-maintaining a second roster.
+    """
+    global _HOUSE_UMA_DATA
+    if _HOUSE_UMA_DATA is not None:
+        return _HOUSE_UMA_DATA
+
+    known_charas = {int(uma["charaId"]) for uma in _UMA_DATA}
+    from .. import patch
+    now = patch._servertime()
+    rows = master_data.query(
+        "SELECT d.id AS card_id, d.chara_id, d.talent_speed, d.talent_stamina, "
+        "d.talent_pow, d.talent_guts, d.talent_wiz, r.skill_set, "
+        "r.proper_ground_turf, r.proper_ground_dirt, "
+        "r.proper_distance_short, r.proper_distance_mile, "
+        "r.proper_distance_middle, r.proper_distance_long, "
+        "r.proper_running_style_nige, r.proper_running_style_senko, "
+        "r.proper_running_style_sashi, r.proper_running_style_oikomi "
+        "FROM chara_data c JOIN card_data d ON d.chara_id=c.id "
+        "JOIN card_rarity_data r ON r.card_id=d.id AND r.rarity=d.default_rarity "
+        "WHERE c.id BETWEEN 1000 AND 1999 AND c.start_date <= ? "
+        "AND d.default_rarity > 0 AND d.id < 9000000 "
+        "AND EXISTS (SELECT 1 FROM gacha_available a "
+        "            WHERE a.card_id=d.id AND a.card_type=1) "
+        "ORDER BY c.start_date DESC, d.id DESC",
+        (now,))
+
+    recent = []
+    seen_charas = set(known_charas)
+    for row in rows:
+        chara_id = int(row["chara_id"])
+        if chara_id in seen_charas:
+            continue
+        seen_charas.add(chara_id)
+
+        skill_ids = ""
+        if row["skill_set"]:
+            skill_set = master_data.query_one(
+                "SELECT * FROM skill_set WHERE id=?", (row["skill_set"],))
+            if skill_set is not None:
+                keys = sorted(
+                    (key for key in skill_set.keys() if key.startswith("skill_id")),
+                    key=lambda key: int(key.removeprefix("skill_id")))
+                skill_ids = ",".join(
+                    str(skill_set[key]) for key in keys if skill_set[key])
+
+        aptitudes = {
+            "aptitudeTurf": row["proper_ground_turf"],
+            "aptitudeDirt": row["proper_ground_dirt"],
+            "aptitudeShort": row["proper_distance_short"],
+            "aptitudeMile": row["proper_distance_mile"],
+            "aptitudeMiddle": row["proper_distance_middle"],
+            "aptitudeLong": row["proper_distance_long"],
+            "aptitudeRunner": row["proper_running_style_nige"],
+            "aptitudeLeader": row["proper_running_style_senko"],
+            "aptitudeBetweener": row["proper_running_style_sashi"],
+            "aptitudeChaser": row["proper_running_style_oikomi"],
+        }
+        recent.append({
+            "charaId": chara_id,
+            "cardId": int(row["card_id"]),
+            "talentSpeed": row["talent_speed"] or 0,
+            "talentStamina": row["talent_stamina"] or 0,
+            "talentPower": row["talent_pow"] or 0,
+            "talentGuts": row["talent_guts"] or 0,
+            "talentWisdom": row["talent_wiz"] or 0,
+            "skillIds": skill_ids,
+            **{
+                key: _APT_VALUE_TO_LETTER.get(int(value or 0), "G")
+                for key, value in aptitudes.items()
+            },
+        })
+
+    _HOUSE_UMA_DATA = recent + _UMA_DATA
+    return _HOUSE_UMA_DATA
+
+
+def _roster_version() -> str:
+    """Include current trainee data so a game update safely refreshes the pool."""
+    reference_charas = {int(uma["charaId"]) for uma in _UMA_DATA}
+    new_umas = [
+        uma for uma in _house_uma_data()
+        if int(uma["charaId"]) not in reference_charas
+    ]
+    payload = json.dumps(new_umas, sort_keys=True, separators=(",", ":"))
+    digest = hashlib.sha256(payload.encode()).hexdigest()[:12]
+    return f"{ROSTER_VERSION}-{digest}"
+
 
 # Stat roll bands for a generated veteran, taken from the real roster's own
 # spread (speed avg ~1115/max 1400, wiz to ~1880, ...). These are strong,
@@ -520,9 +620,9 @@ def _gen_running_style(uma: dict) -> int:
 
 def build_generated_veteran(viewer_id, uma: dict, trained_chara_id: int, rng: random.Random) -> dict:
     """One procedurally-generated veteran for base character `uma` (a
-    uma_data.json entry). Same wire schema as build_trained_chara_from_career;
-    only the source differs -- rolled stats plus the character's own
-    aptitudes/skills, not an actual played career."""
+    uma_data.json or master.mdb entry). Same wire schema as
+    build_trained_chara_from_career; only the source differs -- rolled stats
+    plus the character's own aptitudes/skills, not an actual played career."""
     stats = {}
     for stat, (lo, hi) in _GEN_STAT_BANDS.items():
         talent = uma.get(_GEN_TALENT_KEY[stat], 0) or 0
@@ -595,11 +695,12 @@ def build_generated_veteran(viewer_id, uma: dict, trained_chara_id: int, rng: ra
 
 def generate_house_roster(viewer_id, count: int = HOUSE_ROSTER_SIZE) -> list[dict]:
     """The generated house veteran pool: `count` veterans built from the base
-    characters in uma_data.json, ids assigned in the HOUSE_ID_BASE band.
+    characters in current master data and uma_data.json, ids assigned in the
+    HOUSE_ID_BASE band.
     Deterministic per viewer (seeded by viewer_id) so a viewer's roster is
     stable across restarts and same-version re-seeds."""
     rng = random.Random(zlib.crc32(str(viewer_id).encode()))
-    umas = _UMA_DATA
+    umas = _house_uma_data()
     return [
         build_generated_veteran(viewer_id, umas[i % len(umas)], HOUSE_ID_BASE + i + 1, rng)
         for i in range(count)
@@ -675,11 +776,12 @@ def build_maxed_veteran(viewer_id, card_id: int, trained_chara_id: int = MAXED_I
     CEILING). Built off build_generated_veteran so the wire schema stays
     identical to a real record, then overridden (see _max_out_veteran_fields).
     Assigned an id in the inject sub-band so a house re-seed preserves it."""
-    uma = next((u for u in _UMA_DATA if u.get("cardId") == card_id), None)
+    umas = _house_uma_data()
+    uma = next((u for u in umas if u.get("cardId") == card_id), None)
     rng = random.Random(trained_chara_id)
     # build_generated_veteran needs a base uma for schema; if this card isn't in
     # uma_data.json, borrow any entry's shape and swap the card_id/cloth.
-    rec = build_generated_veteran(viewer_id, uma or _UMA_DATA[0], trained_chara_id, rng)
+    rec = build_generated_veteran(viewer_id, uma or umas[0], trained_chara_id, rng)
     rec["card_id"] = card_id
     rec["race_cloth_id"] = dress_for_card(card_id, uma.get("charaId", 0) if uma else 0)
     rec["running_style"] = 1  # every style is S; Maruzensky runs front (Nige)
@@ -754,11 +856,12 @@ def _load_starter_trained_chara(viewer_id) -> list[dict]:
 def _get_or_seed_roster(viewer_id) -> list[dict]:
     full_state = state_store.get_state(viewer_id) or {}
     roster = full_state.get(ROSTER_KEY)
+    roster_version = _roster_version()
 
     # Current-version roster already seeded (possibly grown by finishes/injects)
     # -> use as-is. Appends never change the version, so they accumulate on top
     # of the generated base.
-    if roster is not None and full_state.get(ROSTER_VERSION_KEY) == ROSTER_VERSION:
+    if roster is not None and full_state.get(ROSTER_VERSION_KEY) == roster_version:
         if any([_max_out_lineage_saddles(c) if _is_maxed(c) else _migrate_legacy_saddles(c)
                 for c in roster]):
             state_store.save_state(viewer_id, full_state)
@@ -772,9 +875,17 @@ def _get_or_seed_roster(viewer_id) -> list[dict]:
     # already-established account behavior this deliberately leaves alone).
     if roster is None:
         full_state[ROSTER_KEY] = _load_starter_trained_chara(viewer_id)
-        full_state[ROSTER_VERSION_KEY] = ROSTER_VERSION
+        full_state[ROSTER_VERSION_KEY] = roster_version
         state_store.save_state(viewer_id, full_state)
         return full_state[ROSTER_KEY]
+
+    # A starter-only account has no generated house pool to refresh. Keep its
+    # real starter roster rather than adding offline veterans during migration.
+    if roster and all(1 <= e.get("trained_chara_id", 0) <= STARTER_ROSTER_SIZE
+                      for e in roster):
+        full_state[ROSTER_VERSION_KEY] = roster_version
+        state_store.save_state(viewer_id, full_state)
+        return roster
 
     # Back up the first pre-house roster once (the captured account characters)
     # so the original stays recoverable.
@@ -794,7 +905,7 @@ def _get_or_seed_roster(viewer_id) -> list[dict]:
         or 1 <= e.get("trained_chara_id", 0) <= STARTER_ROSTER_SIZE
     ]
     full_state[ROSTER_KEY] = generate_house_roster(viewer_id) + preserved
-    full_state[ROSTER_VERSION_KEY] = ROSTER_VERSION
+    full_state[ROSTER_VERSION_KEY] = roster_version
     state_store.save_state(viewer_id, full_state)
     return full_state[ROSTER_KEY]
 

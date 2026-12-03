@@ -42,6 +42,16 @@ A working, feature rich private server implementation for the Global and JP vers
 3. Leave this window open, when the server starts successfully a admin pannel will open in your browser.
 4. Install the Hachimi plugin so the game can communicate with the server.
 
+## Keeping game data current
+
+The server reads trainee, support-card, and banner data from the installed
+Global or JP game's `master.mdb`. After Steam updates the game, stop the server
+and launch it again so it opens the updated database and refreshes extracted
+race data. When the updated database includes newly released trainees, existing
+generated veteran rosters refresh on the next `trained_chara/load`; finished
+careers, starter veterans, and manual injects are preserved. New accounts still
+start with the game's starter veterans.
+
 # Plugin install
 1. Download the hachimi_redirect.dll plugin from the release, or build it (see plugin folder).
 2. Make sure you have ran the game once with Hachimi installed.
